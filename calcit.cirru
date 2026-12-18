@@ -177,23 +177,20 @@
               (reel.typed/Control control) (typed/apply-control updater @*reel control)
               (app.schema/Op action)
                 typed/record-op updater @*reel action (generate-id!) (now-ms)
-            , &unit
+            render-app!
           :examples $ []
-          :schema $ quote $ Fn schema/ResolvedOp (-> Unit) (:features :js-ffi :state)
+          :schema $ quote $ Fn schema/ResolvedOp (-> Unit) (:features :io :js-ffi :state)
         'main! $ %{} 'CodeEntry (:doc |)
           :code $ quote $ defn main! ()
             println "|Running mode:" $ if config/dev? |dev |release
             render-app!
-            add-watch! *reel :changes $ fn (r p)
-              hint-fn $ Fn (typed/State schema/Op schema/Store) (typed/State schema/Op schema/Store) (-> Unit)
-              render-app!
             listen-devtools! |a on-control!
             match
               browser/storage-get $
                 get config/site :storage-key
                 , .unwrap
               (:some raw)
-                dispatch! $ schema/Op :hydrate-storage $ schema/decode-store (parse-cirru-edn raw)
+                dispatch! $ schema/Op :hydrate-storage $ schema/decode-store-text raw
               (:none) &unit
             browser/add-event-listener! |beforeunload $ fn (event) (persist-storage!)
             browser/set-interval! persist-storage! 60000
@@ -222,13 +219,13 @@
         'reload! $ %{} 'CodeEntry (:doc |)
           :code $ quote $ defn reload! ()
             if (js-nullish? build-errors)
-              do (remove-watch! *reel :changes) (clear-cache!)
-                add-watch! *reel :changes $ fn (reel prev)
-                  hint-fn $ Fn (typed/State schema/Op schema/Store) (typed/State schema/Op schema/Store) (-> Unit)
-                  render-app!
+              do (clear-cache!)
                 reset! *reel $ typed/refresh updater @*reel schema/store
-                hud! |ok~ |Ok
-              hud! |error build-errors
+                render-app!
+                (js-cast hud! (Fn String String (-> Unit)))
+                  , |ok~ |Ok
+              (js-cast hud! (Fn String (JsNullish JsObject) (-> Unit)))
+                , |error build-errors
             , &unit
           :examples $ []
           :schema $ quote $ Fn (-> Unit) (:features :io :js-ffi :state)
@@ -267,9 +264,12 @@
           :code $ quote $ defunion ResolvedOp Op reel.typed/Control
           :examples $ []
           :schema $ quote UnionDef
+        'StateValue $ %{} 'CodeEntry (:doc |)
+          :code $ quote $ defunion StateValue Bool Number String Tag (List StateValue) (Map respo.schema/CoordKey StateValue)
+          :examples $ []
         'Store $ %{} 'CodeEntry (:doc |)
           :code $ quote $ defstruct Store
-            :states $ Map Tag Dynamic
+            :states $ Map respo.schema/CoordKey StateValue
             :content String
           :examples $ []
           :schema $ quote StructDef
@@ -277,7 +277,9 @@
           :doc "|Restore legacy Maps or parsed Struct archives by validating named fields into the current Store constructor. The single struct-to-map conversion is an actual archive boundary, not a type assertion; unrelated legacy keys remain ignored."
           :code $ quote $ defn decode-store (raw)
             let
-                fields $ if (map? raw) raw $ if (struct? raw) (&struct:to-map raw) (raise |Saved-store-must-be-a-Map-or-Struct)
+                fields $ if (map? raw) raw $ match (try-struct->map raw)
+                  (:some fields-map) fields-map
+                  (:none) (raise |Saved-store-must-be-a-Map-or-Struct)
               decode-map-as
                 {}
                   :states $ .unwrap $ get fields :states
@@ -291,10 +293,22 @@
                   :states $ {}
                   :content "|历史存档 🐈"
                   :unused |legacy-extra
-                restored $ decode-store $ parse-cirru-edn (format-cirru-edn decoded)
+                restored $ decode-store-text $ format-cirru-edn decoded
               assert= "|历史存档 🐈" $ :content decoded
               assert= "|历史存档 🐈" $ :content restored
               assert= ({}) (:states restored)
+        'decode-store-text $ %{} 'CodeEntry (:doc |)
+          :code $ quote $ defn decode-store-text (raw)
+            match (try-parse-cirru-edn-as raw Store)
+              (:ok store-val) store-val
+              (:err _)
+                match
+                  try-parse-cirru-edn-as raw $ Map Tag app.schema/StateValue
+                  (:ok map-val) (decode-store map-val)
+                  (:err msg)
+                    raise $ str "|Failed to parse saved store: " msg
+          :examples $ []
+          :schema $ quote $ Fn String (-> Store) (:open :decode)
         'store $ %{} 'CodeEntry (:doc |)
           :code $ quote $ def store
             Store :states ({}) :content |
@@ -310,7 +324,7 @@
               (:states cursor data)
                 struct-with store $ :states $ decode-map-as
                   update-state-tree (:states store) cursor data
-                  Map Tag Dynamic
+                  Map respo.schema/CoordKey app.schema/StateValue
               (:content content)
                 struct-with store $ :content content
               (:hydrate-storage data) data
@@ -324,10 +338,18 @@
                   , |test 0
               assert= |keep $ :content next
               assert= |draft $ match
-                get-in (:states next) ([] :editor :data)
-                (:ok value) value
-                (:err error)
-                  raise $ str "|Expected editor data: " error
+                .get (:states next) :editor
+                (:some branch)
+                  match branch
+                    (Map m)
+                      match (.get m :data)
+                        (:some v)
+                          match v
+                            (String s) s
+                            _ $ raise "|Expected String :data"
+                        (:none) (raise "|Expected :data")
+                    _ $ raise "|Expected editor Map"
+                (:none) (raise "|Expected :editor")
               assert= ({}) (:states base)
       :ns $ %{} 'NsEntry (:doc |)
         :code $ quote $ ns app.updater
